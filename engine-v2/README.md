@@ -1,65 +1,99 @@
-# ConcurrentETL
+# ConcurrentETL v2
 
-A multithreaded ETL engine in C++17 that reads rows from PostgreSQL, transforms them and loads them back, using bounded queues between the stages.
+A multithreaded ETL engine in C++17. It reads employee rows from PostgreSQL, calculates total pay, experience and salary category, and writes the results back.
+
+This is a rewrite of the first version in [`../engine`](../engine). The web UI and the Docker setup in this repo still run the first version.
+
+## How it works
 
 ```
-            raw queue                    clean queue
- extractor ──────────▶ transformers (N) ──────────▶ loaders (M) ──▶ PostgreSQL
- 1 thread   (bounded)                    (bounded)   COPY + ON CONFLICT
+extractor  -->  raw queue  -->  transformers  -->  clean queue  -->  loaders  -->  PostgreSQL
+1 thread        bounded         N threads          bounded           M threads
 ```
 
-- **Backpressure:** queues have a size limit, so a slow database cannot fill up memory
-- **Keyset pagination:** `WHERE id > last`, not `OFFSET`, which re-reads every skipped row
-- **Bulk loading:** each loader uses `COPY` into a temp table, then inserts, so running twice is safe
-- **Clean failure:** if one thread fails, the rest stop and the program exits with the error
+- **Bounded queues:** when the database is slow, the queues fill up and the extractor waits, so memory use stays limited.
+- **Reading:** each batch starts after the last id (`WHERE id > last`). `OFFSET` has to walk past every row it skips, so it gets slower as the table grows.
+- **Loading:** each loader sends a batch with `COPY` into a temp table, then inserts it with `ON CONFLICT DO NOTHING`. Running the engine twice does not duplicate rows.
+- **Errors:** if one thread fails, both queues close, the other threads stop, and the program exits with code 1.
 
-## Results
+## What changed from v1
 
-1,000,000 rows, batch size 5,000, median of 5 runs. 2 CPU cores, with PostgreSQL 16 on the same machine.
+| | v1 | v2 |
+|---|---|---|
+| Queues | unlimited | bounded |
+| Reading | `LIMIT` / `OFFSET` | `WHERE id > last` |
+| Loading | 1 thread, multi-row `INSERT` | M threads, `COPY` |
+| Failed batch | logged, then skipped | stops the run |
 
-| Transformers | Loaders | Seconds | Rows per second |
+## Benchmarks
+
+Everything below ran on 2 CPU cores, with PostgreSQL 16 on the same machine.
+
+**v1 against v2**, 200,000 rows, 2 transformers, 2 loaders in v2, median of 3 runs:
+
+| Batch size | v1 | v2 | Speedup |
 |---|---|---|---|
-| 1 | 1 | 4.15 | 241,000 |
-| 4 | 1 | 4.50 | 222,000 |
-| 1 | 2 | 3.24 | 309,000 |
-| 2 | 2 | **3.17** | **315,000** |
-| 2 | 4 | 3.35 | 299,000 |
+| 100 | 12.37 s | 1.43 s | 8.6x |
+| 1,000 | 1.58 s | 0.84 s | 1.9x |
+| 5,000 | 1.56 s | 0.65 s | 2.4x |
 
-The transformation is cheap, so extra transformers do not help. The database is the bottleneck, so a second loader does (1.3×). With only 2 cores shared with PostgreSQL, four loaders are no better than two.
+**Thread counts in v2**, 1,000,000 rows, batch size 5,000, median of 5 runs ([raw data](bench/results.csv)):
 
-Against the first version of this engine (single loader, `INSERT`, `OFFSET`), on 200,000 rows, median of 3:
-
-| Batch size | First version | This version | Speedup |
+| Transformers | Loaders | Time | Rows per second |
 |---|---|---|---|
-| 100 | 15.5 s | 1.69 s | 9.2× |
-| 1,000 | 2.07 s | 0.88 s | 2.3× |
-| 5,000 | 1.98 s | 0.73 s | 2.7× |
+| 1 | 1 | 4.15 s | 241,000 |
+| 2 | 1 | 4.22 s | 237,000 |
+| 4 | 1 | 4.50 s | 222,000 |
+| 1 | 2 | 3.24 s | 309,000 |
+| 2 | 2 | 3.17 s | 315,000 |
+| 2 | 4 | 3.35 s | 299,000 |
 
-## Run it
+Adding transformers does not help, because the calculation is cheap. A second loader makes it about 1.3x faster, because loading is the slow part. Four loaders are no better than two on this 2-core machine.
 
-Needs a C++17 compiler, CMake and libpq (`sudo apt install build-essential cmake libpq-dev postgresql`).
+## Build and run
+
+On Ubuntu or WSL:
 
 ```bash
+sudo apt install build-essential cmake libpq-dev postgresql
 cmake -S . -B build && cmake --build build
+```
+
+`sql/schema.sql` and the integration test **drop and recreate** `source_data` and `processed_data`, so use a throwaway database.
+
+```bash
 export DATABASE_URL="host=localhost dbname=etl user=etl password=..."
 psql "$DATABASE_URL" -f sql/schema.sql
 psql "$DATABASE_URL" -v rows=200000 -f sql/seed.sql
 ./build/etl_engine --transformers 2 --loaders 2 --batch 5000
 ```
 
-`sql/schema.sql`, the integration test and the benchmark **drop and recreate the tables**, so use a throwaway database.
+| Option | Default | Meaning |
+|---|---|---|
+| `--transformers` | 2 | transformer threads |
+| `--loaders` | 2 | loader threads |
+| `--batch` | 5000 | rows per batch |
+| `--queue` | 16 | batches each queue can hold |
+| `--year` | 2026 | year used to calculate experience |
 
-## Test it
+## Tests
 
 ```bash
-./build/unit_tests                          # queue, transformation, escaping
-tests/integration.sh build/etl_engine       # compares the output with the same logic in SQL
-bench/run.sh build/etl_engine               # reproduces the first table
-cmake -S . -B build-tsan -DTSAN=ON && cmake --build build-tsan && ./build-tsan/unit_tests
+./build/unit_tests
+bash tests/integration.sh build/etl_engine
+```
+
+The unit tests cover the queue, the calculations and the escaping. The integration test compares the output with the same logic written in SQL, runs the engine twice, and checks that a database error stops it cleanly.
+
+To check for data races with ThreadSanitizer:
+
+```bash
+cmake -S . -B build-tsan -DTSAN=ON && cmake --build build-tsan
+./build-tsan/unit_tests
 ```
 
 ## Limits
 
-- One extractor, so reading is not parallel
-- Each batch is its own transaction. A failed run can leave some batches loaded; running again fills in the rest
-- Changed source rows are not updated, because existing ids are skipped
+- There is one extractor, so reading is not parallel.
+- Each batch is its own transaction. If a run fails halfway, some batches stay loaded, and the next run adds the rest.
+- If a source row changes after it was loaded, the change is not copied over, because existing ids are skipped.
